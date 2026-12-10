@@ -9,7 +9,6 @@ requests
 jinja2
 psutil
 Pillow
-g4f[all]
+g4f
 curl_cffi
-browser-cookie3
 nest-asyncio
