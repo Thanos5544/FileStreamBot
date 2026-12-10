@@ -9,6 +9,4 @@ requests
 jinja2
 psutil
 Pillow
-g4f
 curl_cffi
-nest-asyncio
