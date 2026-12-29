@@ -20,6 +20,7 @@ query_cache = {}
 song_cache = {}
 
 PER_PAGE = 10
+MAX_RESULTS = 30
 MAX_SIZE = 49 * 1024 * 1024
 
 
@@ -228,7 +229,7 @@ async def fetch_all_songs(query):
     page = 0
     empty = 0
 
-    while empty < 2:
+    while len(songs) < MAX_RESULTS and empty < 2:
         try:
             data = await api_request(
                 "/search/songs",
@@ -253,11 +254,11 @@ async def fetch_all_songs(query):
         empty = 0 if added else empty + 1
         page += 1
 
-    return songs
+    return songs[:MAX_RESULTS]
 
 
-def build_page(user_id, page):
-    songs = search_cache[user_id]
+def build_page(user_id, msg_id, page):
+    songs = search_cache[(user_id, msg_id)]
     pages = (len(songs) - 1) // PER_PAGE + 1
     page = max(0, min(page, pages - 1))
     start = page * PER_PAGE
@@ -294,7 +295,7 @@ def build_page(user_id, page):
     buttons.append(nav)
 
     text = (
-        f"🎧 **Search results:** `{query_cache[user_id]}`\n"
+        f"🎧 **Search results:** `{query_cache[(user_id, msg_id)]}`\n"
         f"Total: {len(songs)}\n\n"
         "Select your song:"
     )
@@ -312,10 +313,10 @@ async def search_music(message, query):
             return
 
         user_id = message.from_user.id
-        search_cache[user_id] = songs
-        query_cache[user_id] = query
+        search_cache[(user_id, status.id)] = songs
+        query_cache[(user_id, status.id)] = query
 
-        text, markup = build_page(user_id, 0)
+        text, markup = build_page(user_id, status.id, 0)
         await status.edit_text(text, reply_markup=markup)
 
     except Exception:
@@ -337,7 +338,7 @@ async def change_page(client, query):
         )
         return
 
-    if owner not in search_cache:
+    if (owner, query.message.id) not in search_cache:
         await query.answer(
             "Search expired. Use /music again.",
             show_alert=True
@@ -345,7 +346,7 @@ async def change_page(client, query):
         return
 
     await query.answer()
-    text, markup = build_page(owner, page)
+    text, markup = build_page(owner, query.message.id, page)
     await query.message.edit_text(text, reply_markup=markup)
 
 
@@ -369,7 +370,7 @@ async def select_music(client, query):
         )
         return
 
-    songs = search_cache.get(owner)
+    songs = search_cache.get((owner, query.message.id))
 
     if not songs or index >= len(songs):
         await query.answer(
@@ -393,25 +394,23 @@ async def select_music(client, query):
         )
 
         if not data.get("success"):
-            await query.message.edit_text("❌ Song details unavailable.")
+            await query.message.reply_text("❌ Song details unavailable.")
             return
 
         details = get_results(data.get("data"))
 
         if not details:
-            await query.message.edit_text("❌ Song not found.")
+            await query.message.reply_text("❌ Song not found.")
             return
 
         selected_song = details[0]
         qualities = get_qualities(selected_song)
 
         if not qualities:
-            await query.message.edit_text(
+            await query.message.reply_text(
                 "❌ No downloadable qualities available."
             )
             return
-
-        song_cache[owner] = selected_song
 
         buttons = []
 
@@ -425,16 +424,17 @@ async def select_music(client, query):
 
         title = selected_song.get("name", "Unknown Song")
 
-        await query.message.edit_text(
+        sent = await query.message.reply_text(
             f"🎵 **{title}**\n"
             f"👤 {get_artist(selected_song)}\n\n"
             "Choose audio quality:",
             reply_markup=InlineKeyboardMarkup(buttons)
         )
+        song_cache[(owner, sent.id)] = selected_song
 
     except Exception:
         logging.exception("Song details error")
-        await query.message.edit_text("❌ Could not fetch song details.")
+        await query.message.reply_text("❌ Could not fetch song details.")
 
 
 # ---------------- DOWNLOAD AUDIO ----------------
@@ -452,7 +452,7 @@ async def download_music(client, query):
         )
         return
 
-    song = song_cache.get(owner)
+    song = song_cache.get((owner, query.message.id))
 
     if not song:
         await query.answer("Song expired. Search again.", show_alert=True)
@@ -469,7 +469,7 @@ async def download_music(client, query):
 
     await query.answer("Downloading audio...")
 
-    status = await query.message.edit_text(
+    status = await query.message.reply_text(
         f"⬇️ Downloading **{selected['quality']}**..."
     )
 
