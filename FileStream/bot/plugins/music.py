@@ -1,6 +1,6 @@
-
 import os
 import re
+import time
 import logging
 import tempfile
 import aiohttp
@@ -16,10 +16,11 @@ API = "https://jiosaavn-music-player.vercel.app/api"
 
 pending_users = set()
 search_cache = {}
+query_cache = {}
 song_cache = {}
 
+PER_PAGE = 10
 MAX_SIZE = 49 * 1024 * 1024
-PAGE_SIZE = 10
 
 
 # ---------------- API REQUEST ----------------
@@ -28,10 +29,7 @@ async def api_request(path, params=None):
     timeout = aiohttp.ClientTimeout(total=45)
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(
-            API + path,
-            params=params
-        ) as response:
+        async with session.get(API + path, params=params) as response:
             response.raise_for_status()
             return await response.json()
 
@@ -45,14 +43,8 @@ def get_results(data):
     if isinstance(data, dict):
         for key in ("results", "songs", "data"):
             value = data.get(key)
-
             if isinstance(value, list):
                 return value
-
-            if isinstance(value, dict):
-                result = get_results(value)
-                if result:
-                    return result
 
     return []
 
@@ -73,7 +65,6 @@ def get_artist(song):
 
         if isinstance(value, dict):
             primary = value.get("primary", [])
-
             if isinstance(primary, list):
                 return ", ".join(
                     x.get("name", "")
@@ -115,18 +106,18 @@ def get_qualities(song):
                 "bitrate": bitrate
             })
 
-    preferred = [320, 160, 96]
+    # Prefer 320, 160 and 96 when available.
     selected = []
 
-    for bitrate in preferred:
+    for bitrate in (320, 160, 96):
         match = next(
             (q for q in qualities if q["bitrate"] == bitrate),
             None
         )
-
         if match:
             selected.append(match)
 
+    # If preferred qualities aren't available, use the best available.
     if len(selected) < 3:
         for item in sorted(
             qualities,
@@ -142,99 +133,64 @@ def get_qualities(song):
     return selected[:3]
 
 
-# ---------------- SEARCH PAGE ----------------
+# ---------------- PROGRESS ----------------
 
-async def fetch_search_page(query, page):
-    data = await api_request(
-        "/search/songs",
-        {
-            "query": query,
-            "page": page,
-            "limit": PAGE_SIZE
-        }
-    )
-
-    if not data.get("success"):
-        raise ValueError("Search failed")
-
-    return get_results(data.get("data"))
+def fmt_size(n):
+    if n < 1024 * 1024:
+        return f"{n / 1024:.2f} KB"
+    return f"{n / (1024 * 1024):.2f} MB"
 
 
-def make_search_keyboard(user_id, songs, page):
-    buttons = []
+def fmt_time(sec):
+    m, s = divmod(int(sec), 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}h {m}m {s}s"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
 
-    for index, song in enumerate(songs):
-        title = song.get("name", "Unknown Song")
-        artist = get_artist(song)
 
-        label = f"🎵 {title[:28]} - {artist[:20]}"
+async def show_progress(current, total, status, header, title, state):
+    now = time.monotonic()
+    if now - state["last"] < 3 and current != total:
+        return
+    state["last"] = now
 
-        buttons.append([
-            InlineKeyboardButton(
-                label[:60],
-                callback_data=f"ms:{user_id}:{index}"
-            )
-        ])
+    speed = current / max(now - state["start"], 0.001)
+    text = f"{header}\n🎵 Track: {title}\n"
 
-    navigation = []
-
-    if page > 0:
-        navigation.append(
-            InlineKeyboardButton(
-                "⬅️ Previous",
-                callback_data=f"mp:{user_id}:{page - 1}"
-            )
+    if total:
+        percent = min(current * 100 / total, 100)
+        filled = int(percent * 12 / 100)
+        bar = "▰" * filled + "▱" * (12 - filled)
+        eta = fmt_time(max(total - current, 0) / speed) if speed else "--"
+        text += (
+            f"[{bar}] {percent:.1f}%\n"
+            f"📦 Progress: {fmt_size(current)} / {fmt_size(total)}\n"
+            f"🚀 Speed: {fmt_size(speed)}/s | ⏳ ETA: {eta}"
+        )
+    else:
+        text += (
+            f"📦 Progress: {fmt_size(current)}\n"
+            f"🚀 Speed: {fmt_size(speed)}/s"
         )
 
-    if len(songs) == PAGE_SIZE:
-        navigation.append(
-            InlineKeyboardButton(
-                "Next ➡️",
-                callback_data=f"mp:{user_id}:{page + 1}"
-            )
-        )
-
-    if navigation:
-        buttons.append(navigation)
-
-    return InlineKeyboardMarkup(buttons)
-
-
-async def show_search_page(message, user_id, search_query, page):
-    songs = await fetch_search_page(search_query, page)
-
-    if not songs:
-        return False
-
-    search_cache[user_id] = {
-        "query": search_query,
-        "page": page,
-        "songs": songs
-    }
-
-    keyboard = make_search_keyboard(user_id, songs, page)
-
-    await message.edit_text(
-        f"🎧 **Search results:** `{search_query}`\n"
-        f"📄 **Page:** {page + 1}\n"
-        f"🎵 **Songs:** {len(songs)}\n\n"
-        "Select your song:",
-        reply_markup=keyboard
-    )
-
-    return True
+    try:
+        await status.edit_text(text)
+    except Exception:
+        pass
 
 
 # ---------------- MUSIC COMMAND ----------------
 
-@FileStream.on_message(
-    filters.private & filters.command("music")
-)
+@FileStream.on_message(filters.private & filters.command("music"))
 async def music_command(client, message):
     user_id = message.from_user.id
     args = message.text.split(maxsplit=1)
 
     if len(args) > 1:
+        pending_users.discard(user_id)
         await search_music(message, args[1].strip())
         return
 
@@ -267,56 +223,112 @@ async def music_text_handler(client, message):
 
 # ---------------- SEARCH SONGS ----------------
 
-async def search_music(message, query):
-    status = await message.reply_text(
-        "🔎 Searching JioSaavn..."
+async def fetch_all_songs(query):
+    songs, seen = [], set()
+    page = 0
+    empty = 0
+
+    while empty < 2:
+        try:
+            data = await api_request(
+                "/search/songs",
+                {"query": query, "page": page, "limit": 40}
+            )
+        except Exception:
+            if songs:
+                break
+            raise
+
+        if not data.get("success"):
+            break
+
+        added = 0
+        for song in get_results(data.get("data")):
+            song_id = song.get("id") or song.get("songId")
+            if song_id and song_id not in seen:
+                seen.add(song_id)
+                songs.append(song)
+                added += 1
+
+        empty = 0 if added else empty + 1
+        page += 1
+
+    return songs
+
+
+def build_page(user_id, page):
+    songs = search_cache[user_id]
+    pages = (len(songs) - 1) // PER_PAGE + 1
+    page = max(0, min(page, pages - 1))
+    start = page * PER_PAGE
+
+    buttons = []
+
+    for index in range(start, min(start + PER_PAGE, len(songs))):
+        song = songs[index]
+        title = song.get("name", "Unknown Song")
+
+        buttons.append([
+            InlineKeyboardButton(
+                f"🎵 {title[:30]} - {get_artist(song)[:20]}",
+                callback_data=f"ms:{user_id}:{index}"
+            )
+        ])
+
+    nav = []
+
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            "⬅️ Prev", callback_data=f"mp:{user_id}:{page - 1}"
+        ))
+
+    nav.append(InlineKeyboardButton(
+        f"{page + 1}/{pages}", callback_data="mnoop"
+    ))
+
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton(
+            "Next ➡️", callback_data=f"mp:{user_id}:{page + 1}"
+        ))
+
+    buttons.append(nav)
+
+    text = (
+        f"🎧 **Search results:** `{query_cache[user_id]}`\n"
+        f"Total: {len(songs)}\n\n"
+        "Select your song:"
     )
+    return text, InlineKeyboardMarkup(buttons)
+
+
+async def search_music(message, query):
+    status = await message.reply_text("🔎 Searching JioSaavn...")
 
     try:
-        user_id = message.from_user.id
-
-        songs = await fetch_search_page(query, 0)
+        songs = await fetch_all_songs(query)
 
         if not songs:
-            await status.edit_text(
-                "❌ No songs found. Try another name."
-            )
+            await status.edit_text("❌ No songs found. Try another name.")
             return
 
-        search_cache[user_id] = {
-            "query": query,
-            "page": 0,
-            "songs": songs
-        }
+        user_id = message.from_user.id
+        search_cache[user_id] = songs
+        query_cache[user_id] = query
 
-        keyboard = make_search_keyboard(user_id, songs, 0)
-
-        await status.edit_text(
-            f"🎧 **Search results:** `{query}`\n"
-            f"📄 **Page:** 1\n"
-            f"🎵 **Songs:** {len(songs)}\n\n"
-            "Select your song:",
-            reply_markup=keyboard
-        )
+        text, markup = build_page(user_id, 0)
+        await status.edit_text(text, reply_markup=markup)
 
     except Exception:
         logging.exception("Music search error")
-
-        await status.edit_text(
-            "❌ Unable to search songs. Please try again."
-        )
+        await status.edit_text("❌ Unable to search songs. Please try again.")
 
 
-# ---------------- NEXT / PREVIOUS PAGE ----------------
+# ---------------- PAGE BUTTONS ----------------
 
-@FileStream.on_callback_query(
-    filters.regex(r"^mp:\d+:\d+$")
-)
-async def music_pagination(client, query):
+@FileStream.on_callback_query(filters.regex(r"^mp:\d+:\d+$"))
+async def change_page(client, query):
     _, owner, page = query.data.split(":")
-
-    owner = int(owner)
-    page = int(page)
+    owner, page = int(owner), int(page)
 
     if query.from_user.id != owner:
         await query.answer(
@@ -325,48 +337,28 @@ async def music_pagination(client, query):
         )
         return
 
-    cache = search_cache.get(owner)
-
-    if not cache:
+    if owner not in search_cache:
         await query.answer(
             "Search expired. Use /music again.",
             show_alert=True
         )
         return
 
-    await query.answer("Loading songs...")
+    await query.answer()
+    text, markup = build_page(owner, page)
+    await query.message.edit_text(text, reply_markup=markup)
 
-    try:
-        success = await show_search_page(
-            query.message,
-            owner,
-            cache["query"],
-            page
-        )
 
-        if not success:
-            await query.answer(
-                "No more songs found.",
-                show_alert=True
-            )
-
-    except Exception:
-        logging.exception("Pagination error")
-
-        await query.answer(
-            "Unable to load this page.",
-            show_alert=True
-        )
+@FileStream.on_callback_query(filters.regex(r"^mnoop$"))
+async def page_count_button(client, query):
+    await query.answer()
 
 
 # ---------------- SELECT SONG ----------------
 
-@FileStream.on_callback_query(
-    filters.regex(r"^ms:\d+:\d+$")
-)
+@FileStream.on_callback_query(filters.regex(r"^ms:\d+:\d+$"))
 async def select_music(client, query):
     _, owner, index = query.data.split(":")
-
     owner = int(owner)
     index = int(index)
 
@@ -377,20 +369,11 @@ async def select_music(client, query):
         )
         return
 
-    cache = search_cache.get(owner)
+    songs = search_cache.get(owner)
 
-    if not cache:
+    if not songs or index >= len(songs):
         await query.answer(
             "Search expired. Use /music again.",
-            show_alert=True
-        )
-        return
-
-    songs = cache["songs"]
-
-    if index >= len(songs):
-        await query.answer(
-            "Song not found.",
             show_alert=True
         )
         return
@@ -399,10 +382,7 @@ async def select_music(client, query):
     song_id = song.get("id") or song.get("songId")
 
     if not song_id:
-        await query.answer(
-            "Song ID not found.",
-            show_alert=True
-        )
+        await query.answer("Song ID not found.", show_alert=True)
         return
 
     await query.answer("Fetching song details...")
@@ -413,17 +393,13 @@ async def select_music(client, query):
         )
 
         if not data.get("success"):
-            await query.message.edit_text(
-                "❌ Song details unavailable."
-            )
+            await query.message.edit_text("❌ Song details unavailable.")
             return
 
         details = get_results(data.get("data"))
 
         if not details:
-            await query.message.edit_text(
-                "❌ Song not found."
-            )
+            await query.message.edit_text("❌ Song not found.")
             return
 
         selected_song = details[0]
@@ -458,20 +434,14 @@ async def select_music(client, query):
 
     except Exception:
         logging.exception("Song details error")
-
-        await query.message.edit_text(
-            "❌ Could not fetch song details."
-        )
+        await query.message.edit_text("❌ Could not fetch song details.")
 
 
 # ---------------- DOWNLOAD AUDIO ----------------
 
-@FileStream.on_callback_query(
-    filters.regex(r"^mq:\d+:\d+$")
-)
+@FileStream.on_callback_query(filters.regex(r"^mq:\d+:\d+$"))
 async def download_music(client, query):
     _, owner, index = query.data.split(":")
-
     owner = int(owner)
     index = int(index)
 
@@ -485,19 +455,13 @@ async def download_music(client, query):
     song = song_cache.get(owner)
 
     if not song:
-        await query.answer(
-            "Song expired. Search again.",
-            show_alert=True
-        )
+        await query.answer("Song expired. Search again.", show_alert=True)
         return
 
     qualities = get_qualities(song)
 
     if index >= len(qualities):
-        await query.answer(
-            "Invalid quality.",
-            show_alert=True
-        )
+        await query.answer("Invalid quality.")
         return
 
     selected = qualities[index]
@@ -519,21 +483,17 @@ async def download_music(client, query):
 
         timeout = aiohttp.ClientTimeout(total=300)
 
-        async with aiohttp.ClientSession(
-            timeout=timeout
-        ) as session:
-
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(
                 API + "/download",
-                params={
-                    "url": audio_url,
-                    "name": title
-                }
+                params={"url": audio_url, "name": title}
             ) as response:
 
                 response.raise_for_status()
 
                 total = 0
+                size = response.content_length or 0
+                state = {"start": time.monotonic(), "last": 0}
 
                 with open(file_path, "wb") as audio_file:
                     async for chunk in response.content.iter_chunked(65536):
@@ -546,12 +506,15 @@ async def download_music(client, query):
 
                         audio_file.write(chunk)
 
+                        await show_progress(
+                            total, size, status,
+                            "⬇️ Downloading Audio...", title, state
+                        )
+
         if total == 0:
             raise ValueError("Downloaded file is empty.")
 
-        await status.edit_text(
-            "📤 Uploading audio to Telegram..."
-        )
+        await status.edit_text("📤 Uploading audio to Telegram...")
 
         await query.message.reply_audio(
             audio=file_path,
@@ -561,7 +524,14 @@ async def download_music(client, query):
             caption=(
                 f"🎵 **{title}**\n"
                 f"👤 {get_artist(song)}\n"
-                f"🎧 Quality: {selected['quality']}"
+                f"🎧 Quality: {selected['quality']}\n"
+                f"📦 Size: {fmt_size(os.path.getsize(file_path))}\n\n"
+                "@Patrick_Botz"
+            ),
+            progress=show_progress,
+            progress_args=(
+                status, "⬆️ Uploading to Telegram...", title,
+                {"start": time.monotonic(), "last": 0}
             )
         )
 
@@ -571,9 +541,7 @@ async def download_music(client, query):
         logging.exception("Music download error")
 
         try:
-            await status.edit_text(
-                "❌ Download failed. Please try again."
-            )
+            await status.edit_text("❌ Download failed. Please try again.")
         except Exception:
             pass
 
