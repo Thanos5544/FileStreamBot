@@ -4,6 +4,7 @@ import time
 import logging
 import tempfile
 import aiohttp
+import functools
 
 from urllib.parse import quote
 from pyrogram import filters
@@ -22,6 +23,17 @@ song_cache = {}
 PER_PAGE = 10
 MAX_RESULTS = 30
 MAX_SIZE = 49 * 1024 * 1024
+
+
+# Bot ke doosre callback handlers tak music ke buttons na pahunche
+def stop_after(func):
+    @functools.wraps(func)
+    async def wrapper(client, query):
+        try:
+            await func(client, query)
+        finally:
+            query.stop_propagation()
+    return wrapper
 
 
 # ---------------- API REQUEST ----------------
@@ -326,7 +338,8 @@ async def search_music(message, query):
 
 # ---------------- PAGE BUTTONS ----------------
 
-@FileStream.on_callback_query(filters.regex(r"^mp:\d+:\d+$"))
+@FileStream.on_callback_query(filters.regex(r"^mp:\d+:\d+$"), group=-1)
+@stop_after
 async def change_page(client, query):
     _, owner, page = query.data.split(":")
     owner, page = int(owner), int(page)
@@ -350,14 +363,16 @@ async def change_page(client, query):
     await query.message.edit_text(text, reply_markup=markup)
 
 
-@FileStream.on_callback_query(filters.regex(r"^mnoop$"))
+@FileStream.on_callback_query(filters.regex(r"^mnoop$"), group=-1)
+@stop_after
 async def page_count_button(client, query):
     await query.answer()
 
 
 # ---------------- SELECT SONG ----------------
 
-@FileStream.on_callback_query(filters.regex(r"^ms:\d+:\d+$"))
+@FileStream.on_callback_query(filters.regex(r"^ms:\d+:\d+$"), group=-1)
+@stop_after
 async def select_music(client, query):
     _, owner, index = query.data.split(":")
     owner = int(owner)
@@ -439,7 +454,8 @@ async def select_music(client, query):
 
 # ---------------- DOWNLOAD AUDIO ----------------
 
-@FileStream.on_callback_query(filters.regex(r"^mq:\d+:\d+$"))
+@FileStream.on_callback_query(filters.regex(r"^mq:\d+:\d+$"), group=-1)
+@stop_after
 async def download_music(client, query):
     _, owner, index = query.data.split(":")
     owner = int(owner)
