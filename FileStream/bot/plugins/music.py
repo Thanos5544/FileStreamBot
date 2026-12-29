@@ -14,14 +14,16 @@ from FileStream.bot import FileStream
 
 API = "https://jiosaavn-music-player.vercel.app/api"
 
-pending = set()
+pending_users = set()
 search_cache = {}
 song_cache = {}
 
 MAX_SIZE = 49 * 1024 * 1024
 
 
-async def api_get(path, params=None):
+# ---------------- API REQUEST ----------------
+
+async def api_request(path, params=None):
     timeout = aiohttp.ClientTimeout(total=45)
 
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -33,14 +35,17 @@ async def api_get(path, params=None):
             return await response.json()
 
 
+# ---------------- DATA HELPERS ----------------
+
 def get_results(data):
     if isinstance(data, list):
         return data
 
     if isinstance(data, dict):
         for key in ("results", "songs", "data"):
-            if isinstance(data.get(key), list):
-                return data[key]
+            value = data.get(key)
+            if isinstance(value, list):
+                return value
 
     return []
 
@@ -52,20 +57,21 @@ def get_artist(song):
         if isinstance(value, str):
             return value
 
+        if isinstance(value, list):
+            names = [
+                x.get("name", "") if isinstance(x, dict) else str(x)
+                for x in value
+            ]
+            return ", ".join(filter(None, names))
+
         if isinstance(value, dict):
-            names = value.get("primary", [])
-            if isinstance(names, list):
+            primary = value.get("primary", [])
+            if isinstance(primary, list):
                 return ", ".join(
                     x.get("name", "")
-                    for x in names if isinstance(x, dict)
+                    for x in primary
+                    if isinstance(x, dict)
                 )
-
-        if isinstance(value, list):
-            return ", ".join(
-                x.get("name", str(x))
-                if isinstance(x, dict) else str(x)
-                for x in value
-            )
 
     return "Unknown Artist"
 
@@ -76,7 +82,8 @@ def get_qualities(song):
     if isinstance(urls, dict):
         urls = list(urls.values())
 
-    result = []
+    qualities = []
+    seen = set()
 
     if isinstance(urls, list):
         for item in urls:
@@ -84,60 +91,93 @@ def get_qualities(song):
                 continue
 
             url = item.get("url") or item.get("link")
-            quality = str(item.get("quality", ""))
+            quality = str(item.get("quality", "Audio"))
 
-            if url:
-                result.append({
-                    "url": url,
-                    "quality": quality or "Audio"
-                })
+            if not url or url in seen:
+                continue
 
-    # Remove duplicate qualities
-    unique = []
-    seen = set()
+            seen.add(url)
 
-    for item in result:
-        if item["url"] not in seen:
-            seen.add(item["url"])
-            unique.append(item)
+            match = re.search(r"\d+", quality)
+            bitrate = int(match.group()) if match else 0
 
-    return unique
+            qualities.append({
+                "url": url,
+                "quality": quality,
+                "bitrate": bitrate
+            })
 
+    # Prefer 320, 160 and 96 when available.
+    preferred = [320, 160, 96]
+    selected = []
+
+    for bitrate in preferred:
+        match = next(
+            (q for q in qualities if q["bitrate"] == bitrate),
+            None
+        )
+        if match:
+            selected.append(match)
+
+    # If preferred qualities aren't available, use the best available.
+    if len(selected) < 3:
+        for item in sorted(
+            qualities,
+            key=lambda x: x["bitrate"],
+            reverse=True
+        ):
+            if item not in selected:
+                selected.append(item)
+
+            if len(selected) >= 3:
+                break
+
+    return selected[:3]
+
+
+# ---------------- MUSIC COMMAND ----------------
 
 @FileStream.on_message(
     filters.private & filters.command("music")
 )
 async def music_command(client, message):
 
-    args = message.text.split(maxsplit=1)
     user_id = message.from_user.id
+    args = message.text.split(maxsplit=1)
 
     if len(args) > 1:
         await search_music(message, args[1].strip())
         return
 
-    pending.add(user_id)
+    pending_users.add(user_id)
 
     await message.reply_text(
-        "🎵 **JioSaavn Music Search**\n\n"
-        "Send me the song name."
+        "🎵 **JioSaavn Music Player**\n\n"
+        "Send me the song name to search."
     )
 
 
+# ---------------- SONG NAME HANDLER ----------------
+
 @FileStream.on_message(
-    filters.private & filters.text & ~filters.command
+    filters.private & filters.text & ~filters.regex(r"^/")
 )
-async def music_text(client, message):
+async def music_text_handler(client, message):
 
     user_id = message.from_user.id
 
-    if user_id not in pending:
+    if user_id not in pending_users:
         return
 
-    pending.discard(user_id)
+    pending_users.discard(user_id)
 
-    await search_music(message, message.text.strip())
+    query = message.text.strip()
 
+    if query:
+        await search_music(message, query)
+
+
+# ---------------- SEARCH SONGS ----------------
 
 async def search_music(message, query):
 
@@ -146,7 +186,7 @@ async def search_music(message, query):
     )
 
     try:
-        data = await api_get(
+        data = await api_request(
             "/search/songs",
             {
                 "query": query,
@@ -162,7 +202,9 @@ async def search_music(message, query):
         songs = get_results(data.get("data"))
 
         if not songs:
-            await status.edit_text("❌ No songs found.")
+            await status.edit_text(
+                "❌ No songs found. Try another name."
+            )
             return
 
         user_id = message.from_user.id
@@ -170,39 +212,41 @@ async def search_music(message, query):
 
         buttons = []
 
-        for i, song in enumerate(songs[:5]):
-
-            title = song.get("name", "Unknown")
+        for index, song in enumerate(songs[:5]):
+            title = song.get("name", "Unknown Song")
             artist = get_artist(song)
 
             buttons.append([
                 InlineKeyboardButton(
                     f"🎵 {title[:30]} - {artist[:20]}",
-                    callback_data=f"ms:{user_id}:{i}"
+                    callback_data=f"ms:{user_id}:{index}"
                 )
             ])
 
         await status.edit_text(
-            f"🎧 **Results for:** `{query}`\n\n"
+            f"🎧 **Search results:** `{query}`\n\n"
             "Select your song:",
             reply_markup=InlineKeyboardMarkup(buttons)
         )
 
     except Exception:
         logging.exception("Music search error")
+
         await status.edit_text(
-            "❌ Unable to search songs. Try again later."
+            "❌ Unable to search songs. Please try again."
         )
 
+
+# ---------------- SELECT SONG ----------------
 
 @FileStream.on_callback_query(
     filters.regex(r"^ms:\d+:\d+$")
 )
-async def select_song(client, query):
+async def select_music(client, query):
 
-    parts = query.data.split(":")
-    owner = int(parts[1])
-    index = int(parts[2])
+    _, owner, index = query.data.split(":")
+    owner = int(owner)
+    index = int(index)
 
     if query.from_user.id != owner:
         await query.answer(
@@ -211,50 +255,57 @@ async def select_song(client, query):
         )
         return
 
-    songs = search_cache.get(owner, [])
+    songs = search_cache.get(owner)
 
-    if index >= len(songs):
-        await query.answer("Search expired.", show_alert=True)
+    if not songs or index >= len(songs):
+        await query.answer(
+            "Search expired. Use /music again.",
+            show_alert=True
+        )
         return
 
     song = songs[index]
-    song_id = song.get("id")
+    song_id = song.get("id") or song.get("songId")
 
     if not song_id:
-        await query.answer("Song ID missing.", show_alert=True)
+        await query.answer("Song ID not found.", show_alert=True)
         return
 
-    await query.answer("Fetching song qualities...")
+    await query.answer("Fetching song details...")
 
     try:
-        data = await api_get(
+        data = await api_request(
             f"/songs/{quote(str(song_id), safe='')}"
         )
 
         if not data.get("success"):
-            await query.message.edit_text("❌ Song details unavailable.")
+            await query.message.edit_text(
+                "❌ Song details unavailable."
+            )
             return
 
         details = get_results(data.get("data"))
 
         if not details:
-            await query.message.edit_text("❌ Song not found.")
-            return
-
-        selected = details[0]
-        qualities = get_qualities(selected)
-
-        if not qualities:
             await query.message.edit_text(
-                "❌ No downloadable audio available."
+                "❌ Song not found."
             )
             return
 
-        song_cache[owner] = selected
+        selected_song = details[0]
+        qualities = get_qualities(selected_song)
+
+        if not qualities:
+            await query.message.edit_text(
+                "❌ No downloadable qualities available."
+            )
+            return
+
+        song_cache[owner] = selected_song
 
         buttons = []
 
-        for i, item in enumerate(qualities[:3]):
+        for i, item in enumerate(qualities):
             buttons.append([
                 InlineKeyboardButton(
                     f"⬇️ {item['quality']}",
@@ -262,30 +313,33 @@ async def select_song(client, query):
                 )
             ])
 
-        title = selected.get("name", "Unknown Song")
+        title = selected_song.get("name", "Unknown Song")
 
         await query.message.edit_text(
             f"🎵 **{title}**\n"
-            f"👤 {get_artist(selected)}\n\n"
-            "Select audio quality:",
+            f"👤 {get_artist(selected_song)}\n\n"
+            "Choose audio quality:",
             reply_markup=InlineKeyboardMarkup(buttons)
         )
 
     except Exception:
         logging.exception("Song details error")
+
         await query.message.edit_text(
             "❌ Could not fetch song details."
         )
 
 
+# ---------------- DOWNLOAD AUDIO ----------------
+
 @FileStream.on_callback_query(
     filters.regex(r"^mq:\d+:\d+$")
 )
-async def download_song(client, query):
+async def download_music(client, query):
 
-    parts = query.data.split(":")
-    owner = int(parts[1])
-    index = int(parts[2])
+    _, owner, index = query.data.split(":")
+    owner = int(owner)
+    index = int(index)
 
     if query.from_user.id != owner:
         await query.answer(
@@ -297,31 +351,31 @@ async def download_song(client, query):
     song = song_cache.get(owner)
 
     if not song:
-        await query.answer("Song expired.", show_alert=True)
+        await query.answer(
+            "Song expired. Search again.",
+            show_alert=True
+        )
         return
 
     qualities = get_qualities(song)
 
-    if index >= min(len(qualities), 3):
+    if index >= len(qualities):
         await query.answer("Invalid quality.")
         return
 
-    item = qualities[index]
-    audio_url = item["url"]
+    selected = qualities[index]
+    audio_url = selected["url"]
 
-    await query.answer("Downloading...")
+    await query.answer("Downloading audio...")
 
     status = await query.message.edit_text(
-        f"⬇️ Downloading {item['quality']}..."
+        f"⬇️ Downloading **{selected['quality']}**..."
     )
 
     file_path = None
 
     try:
-        title = song.get("name", "Song")
-
-        # Use the website's own download endpoint
-        download_url = API + "/download"
+        title = song.get("name", "AudioTrack")
 
         fd, file_path = tempfile.mkstemp(suffix=".mp3")
         os.close(fd)
@@ -333,7 +387,7 @@ async def download_song(client, query):
         ) as session:
 
             async with session.get(
-                download_url,
+                API + "/download",
                 params={
                     "url": audio_url,
                     "name": title
@@ -344,7 +398,7 @@ async def download_song(client, query):
 
                 total = 0
 
-                with open(file_path, "wb") as f:
+                with open(file_path, "wb") as audio_file:
 
                     async for chunk in response.content.iter_chunked(65536):
 
@@ -352,13 +406,13 @@ async def download_song(client, query):
 
                         if total > MAX_SIZE:
                             raise ValueError(
-                                "Audio exceeds Telegram upload limit"
+                                "Audio exceeds Telegram upload limit."
                             )
 
-                        f.write(chunk)
+                        audio_file.write(chunk)
 
         if total == 0:
-            raise ValueError("Empty audio file")
+            raise ValueError("Downloaded file is empty.")
 
         await status.edit_text(
             "📤 Uploading audio to Telegram..."
@@ -369,7 +423,11 @@ async def download_song(client, query):
             title=title,
             performer=get_artist(song),
             duration=int(song.get("duration") or 0),
-            caption=f"🎵 {title}\nQuality: {item['quality']}"
+            caption=(
+                f"🎵 **{title}**\n"
+                f"👤 {get_artist(song)}\n"
+                f"🎧 Quality: {selected['quality']}"
+            )
         )
 
         await status.delete()
@@ -379,11 +437,14 @@ async def download_song(client, query):
 
         try:
             await status.edit_text(
-                "❌ Download failed. Please try another quality."
+                "❌ Download failed. Please try again."
             )
         except Exception:
             pass
 
     finally:
         if file_path and os.path.exists(file_path):
-            os.remove(file_path)
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
