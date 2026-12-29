@@ -19,6 +19,7 @@ search_cache = {}
 song_cache = {}
 
 MAX_SIZE = 49 * 1024 * 1024
+PAGE_SIZE = 10
 
 
 # ---------------- API REQUEST ----------------
@@ -44,8 +45,14 @@ def get_results(data):
     if isinstance(data, dict):
         for key in ("results", "songs", "data"):
             value = data.get(key)
+
             if isinstance(value, list):
                 return value
+
+            if isinstance(value, dict):
+                result = get_results(value)
+                if result:
+                    return result
 
     return []
 
@@ -66,6 +73,7 @@ def get_artist(song):
 
         if isinstance(value, dict):
             primary = value.get("primary", [])
+
             if isinstance(primary, list):
                 return ", ".join(
                     x.get("name", "")
@@ -107,7 +115,6 @@ def get_qualities(song):
                 "bitrate": bitrate
             })
 
-    # Prefer 320, 160 and 96 when available.
     preferred = [320, 160, 96]
     selected = []
 
@@ -116,10 +123,10 @@ def get_qualities(song):
             (q for q in qualities if q["bitrate"] == bitrate),
             None
         )
+
         if match:
             selected.append(match)
 
-    # If preferred qualities aren't available, use the best available.
     if len(selected) < 3:
         for item in sorted(
             qualities,
@@ -135,13 +142,95 @@ def get_qualities(song):
     return selected[:3]
 
 
+# ---------------- SEARCH PAGE ----------------
+
+async def fetch_search_page(query, page):
+    data = await api_request(
+        "/search/songs",
+        {
+            "query": query,
+            "page": page,
+            "limit": PAGE_SIZE
+        }
+    )
+
+    if not data.get("success"):
+        raise ValueError("Search failed")
+
+    return get_results(data.get("data"))
+
+
+def make_search_keyboard(user_id, songs, page):
+    buttons = []
+
+    for index, song in enumerate(songs):
+        title = song.get("name", "Unknown Song")
+        artist = get_artist(song)
+
+        label = f"🎵 {title[:28]} - {artist[:20]}"
+
+        buttons.append([
+            InlineKeyboardButton(
+                label[:60],
+                callback_data=f"ms:{user_id}:{index}"
+            )
+        ])
+
+    navigation = []
+
+    if page > 0:
+        navigation.append(
+            InlineKeyboardButton(
+                "⬅️ Previous",
+                callback_data=f"mp:{user_id}:{page - 1}"
+            )
+        )
+
+    if len(songs) == PAGE_SIZE:
+        navigation.append(
+            InlineKeyboardButton(
+                "Next ➡️",
+                callback_data=f"mp:{user_id}:{page + 1}"
+            )
+        )
+
+    if navigation:
+        buttons.append(navigation)
+
+    return InlineKeyboardMarkup(buttons)
+
+
+async def show_search_page(message, user_id, search_query, page):
+    songs = await fetch_search_page(search_query, page)
+
+    if not songs:
+        return False
+
+    search_cache[user_id] = {
+        "query": search_query,
+        "page": page,
+        "songs": songs
+    }
+
+    keyboard = make_search_keyboard(user_id, songs, page)
+
+    await message.edit_text(
+        f"🎧 **Search results:** `{search_query}`\n"
+        f"📄 **Page:** {page + 1}\n"
+        f"🎵 **Songs:** {len(songs)}\n\n"
+        "Select your song:",
+        reply_markup=keyboard
+    )
+
+    return True
+
+
 # ---------------- MUSIC COMMAND ----------------
 
 @FileStream.on_message(
     filters.private & filters.command("music")
 )
 async def music_command(client, message):
-
     user_id = message.from_user.id
     args = message.text.split(maxsplit=1)
 
@@ -163,7 +252,6 @@ async def music_command(client, message):
     filters.private & filters.text & ~filters.regex(r"^/")
 )
 async def music_text_handler(client, message):
-
     user_id = message.from_user.id
 
     if user_id not in pending_users:
@@ -180,26 +268,14 @@ async def music_text_handler(client, message):
 # ---------------- SEARCH SONGS ----------------
 
 async def search_music(message, query):
-
     status = await message.reply_text(
         "🔎 Searching JioSaavn..."
     )
 
     try:
-        data = await api_request(
-            "/search/songs",
-            {
-                "query": query,
-                "page": 0,
-                "limit": 5
-            }
-        )
+        user_id = message.from_user.id
 
-        if not data.get("success"):
-            await status.edit_text("❌ Search failed.")
-            return
-
-        songs = get_results(data.get("data"))
+        songs = await fetch_search_page(query, 0)
 
         if not songs:
             await status.edit_text(
@@ -207,26 +283,20 @@ async def search_music(message, query):
             )
             return
 
-        user_id = message.from_user.id
-        search_cache[user_id] = songs
+        search_cache[user_id] = {
+            "query": query,
+            "page": 0,
+            "songs": songs
+        }
 
-        buttons = []
-
-        for index, song in enumerate(songs[:5]):
-            title = song.get("name", "Unknown Song")
-            artist = get_artist(song)
-
-            buttons.append([
-                InlineKeyboardButton(
-                    f"🎵 {title[:30]} - {artist[:20]}",
-                    callback_data=f"ms:{user_id}:{index}"
-                )
-            ])
+        keyboard = make_search_keyboard(user_id, songs, 0)
 
         await status.edit_text(
-            f"🎧 **Search results:** `{query}`\n\n"
+            f"🎧 **Search results:** `{query}`\n"
+            f"📄 **Page:** 1\n"
+            f"🎵 **Songs:** {len(songs)}\n\n"
             "Select your song:",
-            reply_markup=InlineKeyboardMarkup(buttons)
+            reply_markup=keyboard
         )
 
     except Exception:
@@ -237,14 +307,66 @@ async def search_music(message, query):
         )
 
 
+# ---------------- NEXT / PREVIOUS PAGE ----------------
+
+@FileStream.on_callback_query(
+    filters.regex(r"^mp:\d+:\d+$")
+)
+async def music_pagination(client, query):
+    _, owner, page = query.data.split(":")
+
+    owner = int(owner)
+    page = int(page)
+
+    if query.from_user.id != owner:
+        await query.answer(
+            "This search belongs to another user.",
+            show_alert=True
+        )
+        return
+
+    cache = search_cache.get(owner)
+
+    if not cache:
+        await query.answer(
+            "Search expired. Use /music again.",
+            show_alert=True
+        )
+        return
+
+    await query.answer("Loading songs...")
+
+    try:
+        success = await show_search_page(
+            query.message,
+            owner,
+            cache["query"],
+            page
+        )
+
+        if not success:
+            await query.answer(
+                "No more songs found.",
+                show_alert=True
+            )
+
+    except Exception:
+        logging.exception("Pagination error")
+
+        await query.answer(
+            "Unable to load this page.",
+            show_alert=True
+        )
+
+
 # ---------------- SELECT SONG ----------------
 
 @FileStream.on_callback_query(
     filters.regex(r"^ms:\d+:\d+$")
 )
 async def select_music(client, query):
-
     _, owner, index = query.data.split(":")
+
     owner = int(owner)
     index = int(index)
 
@@ -255,11 +377,20 @@ async def select_music(client, query):
         )
         return
 
-    songs = search_cache.get(owner)
+    cache = search_cache.get(owner)
 
-    if not songs or index >= len(songs):
+    if not cache:
         await query.answer(
             "Search expired. Use /music again.",
+            show_alert=True
+        )
+        return
+
+    songs = cache["songs"]
+
+    if index >= len(songs):
+        await query.answer(
+            "Song not found.",
             show_alert=True
         )
         return
@@ -268,7 +399,10 @@ async def select_music(client, query):
     song_id = song.get("id") or song.get("songId")
 
     if not song_id:
-        await query.answer("Song ID not found.", show_alert=True)
+        await query.answer(
+            "Song ID not found.",
+            show_alert=True
+        )
         return
 
     await query.answer("Fetching song details...")
@@ -336,8 +470,8 @@ async def select_music(client, query):
     filters.regex(r"^mq:\d+:\d+$")
 )
 async def download_music(client, query):
-
     _, owner, index = query.data.split(":")
+
     owner = int(owner)
     index = int(index)
 
@@ -360,7 +494,10 @@ async def download_music(client, query):
     qualities = get_qualities(song)
 
     if index >= len(qualities):
-        await query.answer("Invalid quality.")
+        await query.answer(
+            "Invalid quality.",
+            show_alert=True
+        )
         return
 
     selected = qualities[index]
@@ -399,9 +536,7 @@ async def download_music(client, query):
                 total = 0
 
                 with open(file_path, "wb") as audio_file:
-
                     async for chunk in response.content.iter_chunked(65536):
-
                         total += len(chunk)
 
                         if total > MAX_SIZE:
