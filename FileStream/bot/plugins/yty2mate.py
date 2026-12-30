@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import uuid
 import asyncio
@@ -17,57 +18,18 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 BASE_HEADERS = {"User-Agent": UA, "Origin": ORIGIN, "Referer": ORIGIN + "/"}
 
 VID_RE = re.compile(r"(?:v=|/shorts/|youtu\.be/|/embed/|/live/)([A-Za-z0-9_-]{11})")
-LOCK = asyncio.Semaphore(1)
-WORKING_VARIANT = None
+LOCK = asyncio.Semaphore(1)      # ek time pe 1 download (512MB RAM safe)
+WORKING_VARIANT = None           # jo tarika chal jaye, wohi agli baar
 
 http = httpx.AsyncClient(headers=BASE_HEADERS, follow_redirects=True,
                          timeout=httpx.Timeout(30, read=600))
 
 QBTN = {
-    "mp4": [("1080p", "1080"), ("720p", "720"), ("360p", "360"),
-            ("240p", "240"), ("144p", "144")],
-    "mp3": [("320kbps", "320"), ("256kbps", "256"), ("128kbps", "128")],
+    "mp4": [("1080p", "1080"), ("720p", "720"), ("360p", "360"), ("144p", "144")],
+    "mp3": [("320kbps", "320"), ("128kbps", "128")],
 }
 
-BAR_LEN = 12
-EDIT_GAP = 2   # har 2 sec me update (Telegram flood se bachne ke liye)
 
-
-# ---------------- formatting ----------------
-def hsize(n: float) -> str:
-    if n < 1024:
-        return f"{int(n)} B"
-    for u in ("KB", "MB", "GB"):
-        n /= 1024
-        if n < 1024 or u == "GB":
-            return f"{n:.2f} {u}"
-
-
-def heta(s: float) -> str:
-    s = int(max(s, 0))
-    if s >= 3600:
-        return f"{s // 3600}h {s % 3600 // 60}m"
-    if s >= 60:
-        return f"{s // 60}m {s % 60}s"
-    return f"{s}s"
-
-
-def bar_text(done: float, total: float, speed: float) -> str:
-    if total > 0:
-        pct = done / total * 100
-        filled = min(int(pct / 100 * BAR_LEN), BAR_LEN)
-        bar = "▰" * filled + "▱" * (BAR_LEN - filled)
-        eta = heta((total - done) / speed if speed > 0 else 0)
-        body = (f"[{bar}] {pct:.1f}%\n"
-                f"📦 Progress: {hsize(done)} / {hsize(total)}")
-    else:
-        eta = "0s"
-        body = f"[{'▱' * BAR_LEN}] ?%\n📦 Progress: {hsize(done)}"
-    body += f"\n🚀 Speed: {hsize(speed)}/s | ⏳ ETA: {eta}"
-    return body
-
-
-# ---------------- helpers ----------------
 def vid_from(text: str):
     m = VID_RE.search(text or "")
     if m:
@@ -97,28 +59,16 @@ async def get_title(vid: str):
         return "", ""
 
 
-async def get_thumb(vid: str):
-    """YouTube thumbnail file me save karo (maxres, warna hq)."""
-    for name in ("maxresdefault", "hqdefault"):
-        try:
-            r = await http.get(f"https://i.ytimg.com/vi/{vid}/{name}.jpg")
-            if r.status_code == 200 and 1000 < len(r.content) < 190000:
-                p = os.path.join(DL_DIR, f"thumb_{vid}.jpg")
-                with open(p, "wb") as f:
-                    f.write(r.content)
-                return p
-        except Exception:
-            pass
-    return None
-
-
 async def _convert(vid: str, fmt: str, quality: str):
+    """cnv.cx API se tunnel link nikaalo (y2mate ka andar wala engine)."""
     global WORKING_VARIANT
 
+    # Step 1: sanity key
     kr = await http.get(f"{API}/sanity/key", params={"id": vid})
     kr.raise_for_status()
     key = (kr.json() or {}).get("key") or ""
 
+    # Step 2: converter request (bilkul site jaisi)
     payload = {
         "link": f"https://youtu.be/{vid}",
         "format": fmt,
@@ -128,6 +78,7 @@ async def _convert(vid: str, fmt: str, quality: str):
         "vCodec": "h264",
     }
 
+    # Key kahin bhejni ho to saare tarike try karo
     variants = ["none", "data", "header", "auth", "both"]
     if WORKING_VARIANT:
         variants = [WORKING_VARIANT] + [v for v in variants if v != WORKING_VARIANT]
@@ -155,73 +106,105 @@ async def _convert(vid: str, fmt: str, quality: str):
     raise Exception(f"Converter ne link nahi diya -> {last}")
 
 
-async def _download(url: str, ext: str, status: Message) -> str:
-    path = os.path.join(DL_DIR, uuid.uuid4().hex + ext)
+async def progress(done, total, status, title, state):
+    """Download/upload bar. Har 4 sec pe hi edit (FloodWait se bachne ke liye)."""
+    now = time.time()
+    if now - state.get("t", 0) < 4 and done != total:
+        return
+    state["t"] = now
+    mb = done / 1048576
+    if total:
+        pct = min(done * 100 / total, 100)
+        fill = int(pct // 10)
+        text = (f"{title}\n[{'█' * fill}{'░' * (10 - fill)}] {pct:.0f}%\n"
+                f"{mb:.1f} / {total / 1048576:.1f} MB")
+    else:
+        text = f"{title}\n{mb:.1f} MB ho gaya..."
+    try:
+        await status.edit_text(text)
+    except Exception:
+        pass
+
+
+async def _run(*cmd):
+    p = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, err = await p.communicate()
+    if p.returncode:
+        raise Exception(f"{cmd[0]} fail: {err.decode(errors='ignore')[-200:]}")
+    return out
+
+
+async def fix_video(path):
+    """MP4 ko remux karo (duration/seek theek) aur duration, width, height nikaalo."""
+    fixed = path[:-4] + "_fix.mp4"
+    try:
+        await _run("ffmpeg", "-y", "-v", "error", "-i", path, "-map", "0:v:0",
+                   "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", fixed)
+        os.replace(fixed, path)
+    finally:
+        if os.path.exists(fixed):
+            os.remove(fixed)
+    info = json.loads(await _run(
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height:format=duration", "-of", "json", path))
+    st = info["streams"][0]
+    return int(float(info["format"].get("duration", 0))), st["width"], st["height"]
+
+
+async def get_thumb(vid):
+    """320x180 JPG, Telegram thumbnail limit ke andar."""
+    try:
+        r = await http.get(f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg")
+        r.raise_for_status()
+        path = os.path.join(DL_DIR, uuid.uuid4().hex + ".jpg")
+        with open(path, "wb") as f:
+            f.write(r.content)
+        return path
+    except Exception:
+        return None
+
+
+async def _download(url: str, path: str, status):
+    state = {}
     async with http.stream("GET", url) as r:
         r.raise_for_status()
         if "text/html" in r.headers.get("content-type", "").lower():
             raise Exception("Link expire ho gaya, dobara try kar")
-        total = int(r.headers.get("content-length") or 0)
-        done, last_edit, t0 = 0, 0.0, time.time()
+        total = int(r.headers.get("content-length")
+                    or r.headers.get("estimated-content-length") or 0)
+        done = 0
         with open(path, "wb") as f:
             async for chunk in r.aiter_bytes(256 * 1024):
                 f.write(chunk)
                 done += len(chunk)
-                now = time.time()
-                if now - last_edit >= EDIT_GAP:
-                    last_edit = now
-                    speed = done / max(now - t0, 0.001)
-                    try:
-                        await status.edit_text(bar_text(done, total, speed))
-                    except Exception:
-                        pass
-    return path
+                await progress(done, total, status, "⬇️ Downloading...", state)
+    if os.path.getsize(path) < 10_000:
+        raise Exception("File adhoori aayi, dobara try kar")
 
 
-def _up_progress(status: Message):
-    """Upload ke waqt Pyrogram progress callback."""
-    st = {"t0": time.time(), "last": 0.0}
-
-    async def prog(cur: int, tot: int):
-        now = time.time()
-        if now - st["last"] < EDIT_GAP and cur < tot:
-            return
-        st["last"] = now
-        speed = cur / max(now - st["t0"], 0.001)
-        try:
-            await status.edit_text(bar_text(cur, tot, speed))
-        except Exception:
-            pass
-
-    return prog
-
-
-# ---------------- keyboards ----------------
 def quality_kb(vid: str, fmt: str):
-    labels = QBTN[fmt]
-    rows = []
+    labels, rows = QBTN[fmt], []
     for i in range(0, len(labels), 2):
         rows.append([InlineKeyboardButton(t, callback_data=f"dl:{vid}:{fmt}:{q}")
                      for t, q in labels[i:i + 2]])
-    other = "mp3" if fmt == "mp4" else "mp4"
-    rows.append([InlineKeyboardButton(
-        "🎵 Audio Quality" if other == "mp3" else "🎬 Video Quality",
-        callback_data=f"q:{vid}:{other}")])
     return InlineKeyboardMarkup(rows)
 
 
-# ---------------- commands ----------------
 async def _ask(message: Message, fmt: str):
     vid = vid_from(_get_url(message))
     if not vid:
         cmd = "song" if fmt == "mp3" else "yt"
-        return await message.reply_text(f"❌ Usage: `/{cmd} <youtube link>`")
+        return await message.reply_text(f"❌ Usage: /{cmd} youtube_link")
 
     title, channel = await get_title(vid)
-    icon = "🎬" if fmt == "mp4" else "🎧"
-    head = f"{icon} **{title}**\n👤 {channel}\n\n" if title else ""
-    await message.reply_text(head + "Quality select kar 👇",
-                             reply_markup=quality_kb(vid, fmt))
+    txt = (f"🎧 **{title}**\n👤 {channel}\n\nQuality select kar 👇"
+           if title else "Quality select kar 👇")
+    try:
+        await message.reply_photo(f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                                  caption=txt, reply_markup=quality_kb(vid, fmt))
+    except Exception:
+        await message.reply_text(txt, reply_markup=quality_kb(vid, fmt))
 
 
 @Client.on_message(filters.command(["yt", "ytv", "video"]))
@@ -234,55 +217,45 @@ async def yt_audio(client: Client, message: Message):
     await _ask(message, "mp3")
 
 
-# ---------------- callbacks ----------------
-@Client.on_callback_query(filters.regex(r"^q:"))
-async def switch_menu(client: Client, cq: CallbackQuery):
-    _, vid, fmt = cq.data.split(":")
-    title, channel = await get_title(vid)
-    icon = "🎬" if fmt == "mp4" else "🎧"
-    head = f"{icon} **{title}**\n👤 {channel}\n\n" if title else ""
-    await cq.message.edit_text(head + "Quality select kar 👇",
-                               reply_markup=quality_kb(vid, fmt))
-    await cq.answer()
-
-
 @Client.on_callback_query(filters.regex(r"^dl:"))
 async def do_download(client: Client, cb: CallbackQuery):
     _, vid, fmt, q = cb.data.split(":")
     await cb.answer()
     status = await cb.message.reply_text("⏳ Shuru kar raha hu...")
 
-    path = thumb = None
+    path = os.path.join(DL_DIR, uuid.uuid4().hex + (".mp3" if fmt == "mp3" else ".mp4"))
+    thumb = None
     try:
         async with LOCK:
             await status.edit_text("🔗 Link nikaal raha hu...")
             url, filename = await _convert(vid, fmt, q)
+            await _download(url, path, status)
 
-            await status.edit_text("⬇️ Downloading...")
-            path = await _download(url, ".mp3" if fmt == "mp3" else ".mp4", status)
+            title, channel = await get_title(vid)
+            thumb = await get_thumb(vid)
+            if fmt == "mp4":
+                await status.edit_text("🛠 Video theek kar raha hu...")
+                duration, width, height = await fix_video(path)
 
-        thumb = await get_thumb(vid)
-        title, channel = await get_title(vid)
-        title = title or filename or "YouTube"
-        await status.edit_text("📤 Uploading...")
-        prog = _up_progress(status)
-
-        if fmt == "mp3":
-            await cb.message.reply_audio(
-                audio=path, title=title, performer=channel or None,
-                thumb=thumb, caption=f"🎵 {title}\n🎚 {q}kbps",
-                progress=prog)
-        else:
-            await cb.message.reply_video(
-                video=path, thumb=thumb,
-                caption=f"🎬 {title}\n📺 {q}p",
-                supports_streaming=True, progress=prog)
+            await status.edit_text("📤 Uploading...")
+            up = ("📤 Uploading...", {})
+            if fmt == "mp3":
+                await cb.message.reply_audio(
+                    audio=path, title=title or filename or "audio",
+                    performer=channel or None, thumb=thumb,
+                    caption=f"🎵 {title}\n🎚 {q}kbps",
+                    progress=progress, progress_args=(status, *up))
+            else:
+                await cb.message.reply_video(
+                    video=path, caption=f"🎬 {title}\n📺 {q}p",
+                    duration=duration, width=width, height=height,
+                    thumb=thumb, supports_streaming=True,
+                    progress=progress, progress_args=(status, *up))
         await status.delete()
 
     except Exception as e:
         await status.edit_text(f"❌ Error: `{str(e)[:300]}`")
     finally:
-        if path and os.path.exists(path):
-            os.remove(path)
-        if thumb and os.path.exists(thumb):
-            os.remove(thumb)
+        for p in (path, thumb):
+            if p and os.path.exists(p):
+                os.remove(p)
