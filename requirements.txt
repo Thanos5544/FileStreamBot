@@ -10,3 +10,5 @@ jinja2
 psutil
 Pillow
 curl_cffi
+httpx
+playwright
