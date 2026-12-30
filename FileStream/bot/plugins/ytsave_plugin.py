@@ -1,147 +1,139 @@
 import os
 import re
 import uuid
-import shutil
 import asyncio
-import tempfile
 import httpx
 from pyrogram import Client, filters
-from pyrogram.types import (Message, CallbackQuery,
-                            InlineKeyboardMarkup, InlineKeyboardButton)
+from pyrogram.types import Message
 from playwright.async_api import async_playwright
 
 SITE = "https://app.ytsave.to/en4/"
 DL_DIR = "downloads"
 os.makedirs(DL_DIR, exist_ok=True)
 
-YT_REGEX = re.compile(r"(https?://)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)/\S+")
+YT_REGEX = re.compile(r"(https?://)?(www\.|m\.)?(youtube\.com|youtu\.be)/\S+")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
-MAX_MB = 1950           # Telegram bot upload limit ~2000 MB
-PROCESS_TIMEOUT = 600   # "Needs processing" ke liye max wait (sec)
-LOCK = asyncio.Semaphore(1)  # ek time pe ek browser
-PENDING = {}  # key -> link aur formats (restart pe clear)
-
-# Har Download button ka card text (quality, format, size) nikaalta hai
-CARD_JS = """el => {
-  let n = el;
-  while (n.parentElement) {
-    n = n.parentElement;
-    if (/\\b(MP4|M4A|MP3|WEBM|OPUS)\\b/i.test(n.innerText)) return n.innerText;
-  }
-  return '';
-}"""
+LINK_HINTS = ("googlevideo.com", ".mp4", ".mp3", ".m4a", "download", "dl=", "token=")
 
 
-def _size_mb(text):
-    m = re.search(r"([\d.]+)\s*(KB|MB|GB)", text, re.I)
-    if not m:
-        return 0
-    return float(m[1]) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[m[2].upper()]
+def _pick_best(links, mode):
+    """Site pe mile links me se best choose karo."""
+    def score(l):
+        t = (l["text"] + " " + l["href"]).lower()
+        s = 0
+        if mode == "audio":
+            if "mp3" in t: s += 10
+            if "audio" in t or "m4a" in t: s += 6
+            if "mp4" in t or "video" in t: s -= 5
+        else:
+            if "mp4" in t: s += 5
+            if "720" in t: s += 10
+            elif "480" in t: s += 7
+            elif "360" in t: s += 5
+            if "mp3" in t or "audio" in t: s -= 10
+        return s
 
-
-def _label(text, mode):
-    """Card text se button label, jaise '720p MP4 340 MB'. Galat/badi file pe None."""
-    fmt = re.search(r"\b(MP4|M4A|MP3|WEBM|OPUS)\b", text, re.I)
-    q = re.search(r"\b\d{3,4}p\d*" if mode == "v" else r"\b\d+\s*kbps", text, re.I)
-    size = _size_mb(text)
-    if not fmt or size > MAX_MB or (mode == "v" and (not q or fmt[1].upper() != "MP4")):
+    good = [l for l in links
+            if l["href"].startswith("http")
+            and any(h in l["href"].lower() for h in LINK_HINTS)
+            and "ytsave.to/en" not in l["href"]]
+    if not good:
         return None
-    parts = [q[0] if q else "", fmt[1].upper(), f"{size:.0f} MB" if size else ""]
-    return " ".join(x for x in parts if x)
+    return max(good, key=score)["href"]
 
 
-async def _open_site(context, yt_url):
-    page = await context.new_page()
-    await page.goto(SITE, wait_until="domcontentloaded", timeout=60000)
-    inp = page.locator("input[type='url'], input[type='text'], input[type='search']").first
-    await inp.fill(yt_url, timeout=20000)
-    await inp.press("Enter")
-    return page
-
-
-async def _formats(page, mode):
-    """Tab kholo aur {label: button} lautao."""
-    name = "Video" if mode == "v" else "Audio"
-    await page.get_by_text(re.compile(rf"^\s*{name}\s*\d+\s*$")).first.click(timeout=60000)
-    await asyncio.sleep(2)
-    buttons = page.locator("button:visible, a:visible").filter(
-        has_text=re.compile(r"^\s*Download\s*$", re.I))
-    await buttons.first.wait_for(timeout=20000)
-    found = {}
-    for i in range(await buttons.count()):
-        label = _label(await buttons.nth(i).evaluate(CARD_JS), mode)
-        if label:
-            found.setdefault(label, buttons.nth(i))
-    return found
-
-
-async def get_menu(yt_url):
+async def ytsave_fetch(yt_url: str, mode: str):
+    """
+    Returns ("url", direct_link) ya ("file", local_path)
+    Fail hone pe Exception, saath me screenshot path.
+    """
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+        context = await browser.new_context(user_agent=UA, accept_downloads=True)
+        page = await context.new_page()
+
+        # Ad popups / new tabs band karo
+        async def _kill_popup(pg):
+            if pg != page:
+                try:
+                    await pg.close()
+                except Exception:
+                    pass
+        context.on("page", lambda pg: asyncio.ensure_future(_kill_popup(pg)))
+
         try:
-            page = await _open_site(await browser.new_context(user_agent=UA), yt_url)
-            menu = {}
-            for mode in ("v", "a"):
-                menu[mode] = list(await _formats(page, mode))[:8]
-            return menu
-        finally:
-            await browser.close()
+            await page.goto(SITE, wait_until="domcontentloaded", timeout=60000)
 
+            # Input box me link daalo
+            inp = page.locator(
+                "input[type='url'], input[type='text'], input[type='search'], "
+                "input[name*='url' i], input[id*='url' i]"
+            ).first
+            await inp.wait_for(timeout=20000)
+            await inp.fill(yt_url)
+            await inp.press("Enter")
 
-async def fetch(yt_url, mode, label, folder, status):
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
-        try:
-            context = await browser.new_context(user_agent=UA, accept_downloads=True)
-            downloads = []
-            context.on("page", lambda pg: pg.on("download", downloads.append))
-            page = await _open_site(context, yt_url)
-
-            found = await _formats(page, mode)
-            if label not in found:
-                raise Exception("Ye quality ab site pe nahi mili, link dobara bhejo")
-            downloads.clear()
-            await found[label].click()
-            await status.edit_text(f"⚙️ {label} process ho raha hai, ruko...")
-
-            exts = (".mp4",) if mode == "v" else (".mp3", ".m4a", ".opus", ".webm")
-            loop = asyncio.get_running_loop()
-            end = loop.time() + PROCESS_TIMEOUT
-            while loop.time() < end:
-                for d in list(downloads):
-                    name = os.path.basename(d.suggested_filename)
-                    if name.lower().endswith(exts):
-                        path = os.path.join(folder, name[-100:])
-                        await d.save_as(path)
-                        return path
-                    downloads.remove(d)  # ad wali file ignore
-                for pg in context.pages:
-                    try:
-                        links = await pg.eval_on_selector_all(
-                            "a[href*='googlevideo.com']", "els => els.map(a => a.href)")
-                    except Exception:
-                        continue
-                    if links:
-                        return await _download_file(links[0], folder, exts[0])
-                await asyncio.sleep(2)
-            raise Exception("Processing ke baad download start nahi hua")
-        except Exception:
+            # Submit button bhi try karo (agar Enter se kaam na ho)
             try:
-                shot = os.path.join(folder, "debug.png")
-                await context.pages[0].screenshot(path=shot)
+                btn = page.locator(
+                    "button[type='submit'], button:has-text('Download'), "
+                    "button:has-text('Start'), button:has-text('Convert')"
+                ).first
+                if await btn.is_visible(timeout=3000):
+                    await btn.click()
             except Exception:
                 pass
+
+            # 60 sec tak download links ka wait karo
+            for _ in range(60):
+                await asyncio.sleep(1)
+                links = await page.evaluate(
+                    """() => Array.from(document.querySelectorAll('a[href]'))
+                         .map(a => ({href: a.href, text: (a.innerText || '').trim()}))"""
+                )
+                best = _pick_best(links, mode)
+                if best:
+                    return ("url", best)
+
+                # Kuch sites pe pehle "Convert/Download" button dabana padta hai
+                word = "MP3" if mode == "audio" else "MP4"
+                cand = page.locator(
+                    f"button:has-text('{word}'), a:has-text('{word}'), "
+                    "button:has-text('Download'):visible"
+                )
+                if await cand.count() > 0:
+                    try:
+                        async with page.expect_download(timeout=8000) as dl_info:
+                            await cand.first.click()
+                        dl = await dl_info.value
+                        ext = ".mp3" if mode == "audio" else ".mp4"
+                        path = os.path.join(DL_DIR, f"{uuid.uuid4().hex}{ext}")
+                        await dl.save_as(path)
+                        return ("file", path)
+                    except Exception:
+                        pass  # Download trigger nahi hua, loop chalta rahega
+
+            raise Exception("Site se download link nahi mila (timeout)")
+
+        except Exception as e:
+            shot = os.path.join(DL_DIR, f"debug_{uuid.uuid4().hex}.png")
+            try:
+                await page.screenshot(path=shot, full_page=True)
+            except Exception:
+                shot = None
+            e.screenshot = shot
             raise
         finally:
             await browser.close()
 
 
-async def _download_file(url: str, folder: str, ext: str) -> str:
-    path = os.path.join(folder, "file" + ext)
+async def _download_file(url: str, mode: str) -> str:
+    ext = ".mp3" if mode == "audio" else ".mp4"
+    path = os.path.join(DL_DIR, f"{uuid.uuid4().hex}{ext}")
     headers = {"User-Agent": UA, "Referer": SITE}
-    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=60) as c:
+    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=None) as c:
         async with c.stream("GET", url) as r:
             r.raise_for_status()
             with open(path, "wb") as f:
@@ -151,70 +143,55 @@ async def _download_file(url: str, folder: str, ext: str) -> str:
 
 
 def _get_url(message: Message):
-    texts = [message.text or ""]
-    if message.reply_to_message:
-        r = message.reply_to_message
-        texts.append(r.text or r.caption or "")
-    for t in texts:
-        m = YT_REGEX.search(t)
+    if len(message.command) > 1:
+        return message.command[1]
+    if message.reply_to_message and message.reply_to_message.text:
+        m = YT_REGEX.search(message.reply_to_message.text)
         if m:
             return m.group(0)
     return None
 
 
-@Client.on_message(filters.command(["yt", "ytv", "video", "song", "yta", "audio"])
-                   | (filters.private & filters.regex(YT_REGEX) & ~filters.regex(r"^/")))
-async def yt_menu(client: Client, message: Message):
+async def _handle(message: Message, mode: str):
     url = _get_url(message)
-    if not url:
-        return await message.reply_text("❌ YouTube link bhejo")
-    status = await message.reply_text("🔎 Qualities nikaal raha hu...")
+    if not url or not YT_REGEX.match(url):
+        cmd = "song" if mode == "audio" else "yt"
+        return await message.reply_text(f"❌ Usage: `/{cmd} <youtube link>`")
+
+    status = await message.reply_text("⏳ ytsave.to se link nikaal raha hu...")
+    path = None
     try:
-        async with LOCK:
-            menu = await get_menu(url)
-        key = uuid.uuid4().hex[:10]
-        PENDING[key] = {"url": url, "user": message.from_user.id, "menu": menu}
-        rows = []
-        for mode, icon in (("v", "🎬"), ("a", "🎵")):
-            btns = [InlineKeyboardButton(f"{icon} {lbl}", callback_data=f"yts|{key}|{mode}|{i}")
-                    for i, lbl in enumerate(menu[mode])]
-            rows += [btns[i:i + 2] for i in range(0, len(btns), 2)]
-        if not rows:
-            raise Exception("Koi format nahi mila")
-        await status.edit_text("👇 Quality chuno:", reply_markup=InlineKeyboardMarkup(rows))
-    except Exception as e:
-        await status.edit_text(f"❌ Error: `{str(e)[:500]}`")
-
-
-@Client.on_callback_query(filters.regex(r"^yts\|"))
-async def yt_pick(client: Client, query: CallbackQuery):
-    _, key, mode, i = query.data.split("|")
-    job = PENDING.get(key)
-    if not job:
-        return await query.answer("Purana button hai, link dobara bhejo", show_alert=True)
-    if query.from_user.id != job["user"]:
-        return await query.answer("Ye tumhara request nahi hai", show_alert=True)
-    PENDING.pop(key)  # double click se bachao
-    await query.answer()
-
-    status = query.message
-    label = job["menu"][mode][int(i)]
-    await status.edit_text("⏳ Queue mein...")
-    folder = tempfile.mkdtemp(dir=DL_DIR)
-    try:
-        async with LOCK:
-            path = await fetch(job["url"], mode, label, folder, status)
-        await status.edit_text("📤 Uploading...")
-        title = os.path.splitext(os.path.basename(path))[0]
-        if mode == "a":
-            await status.reply_audio(audio=path, caption=f"🎵 {title}")
+        kind, val = await ytsave_fetch(url, mode)
+        if kind == "url":
+            await status.edit_text("⬇️ Downloading...")
+            path = await _download_file(val, mode)
         else:
-            await status.reply_video(video=path, caption=f"🎬 {title}", supports_streaming=True)
+            path = val
+
+        await status.edit_text("📤 Uploading...")
+        if mode == "audio":
+            await message.reply_audio(audio=path, caption="🎵 via ytsave.to")
+        else:
+            await message.reply_video(video=path, caption="🎬 via ytsave.to",
+                                      supports_streaming=True)
         await status.delete()
+
     except Exception as e:
-        await status.edit_text(f"❌ Error: `{str(e)[:500]}`")
-        shot = os.path.join(folder, "debug.png")
-        if os.path.exists(shot):
-            await status.reply_photo(shot, caption="🐞 Debug screenshot")
+        await status.edit_text(f"❌ Error: `{e}`")
+        shot = getattr(e, "screenshot", None)
+        if shot and os.path.exists(shot):
+            await message.reply_photo(shot, caption="🐞 Debug screenshot (site pe kya dikha)")
+            os.remove(shot)
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        if path and os.path.exists(path):
+            os.remove(path)
+
+
+@Client.on_message(filters.command(["yt", "ytv", "video"]))
+async def yt_video(client: Client, message: Message):
+    await _handle(message, "video")
+
+
+@Client.on_message(filters.command(["song", "yta", "audio"]))
+async def yt_audio(client: Client, message: Message):
+    await _handle(message, "audio")
