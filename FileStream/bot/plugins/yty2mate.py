@@ -231,7 +231,7 @@ async def _show_menu(message: Message, vid: str, fmt: str):
 async def yt_video(client: Client, message: Message):
     vid = vid_from(_get_url(message))
     if not vid:
-        return await message.reply_text("❌ Usage: `/yt <youtube link>`")
+        return await message.reply_text("🔗 Link bhi saath mein bhejo:\n\n`/yt your_link`")
     await _show_menu(message, vid, "mp4")
 
 
@@ -239,8 +239,15 @@ async def yt_video(client: Client, message: Message):
 async def yt_audio(client: Client, message: Message):
     vid = vid_from(_get_url(message))
     if not vid:
-        return await message.reply_text("❌ Usage: `/song <youtube link>`")
+        return await message.reply_text("🔗 Link bhi saath mein bhejo:\n\n`/song your_link`")
     await _show_menu(message, vid, "mp3")
+
+
+@Client.on_message(filters.regex(r"(?i)^\s*(yt|song)\s*$"))
+async def usage_hint(client: Client, message: Message):
+    cmd = message.text.strip().lower()
+    await message.reply_text(
+        f"🔗 Link bhi saath mein bhejo:\n\n`/{cmd} your_link`")
 
 
 # ---------------- callbacks ----------------
